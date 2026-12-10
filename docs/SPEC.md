@@ -70,6 +70,29 @@
 
 ## 4. Phase-2 Extension Specifications
 
-- **动态微批打包对齐**：`IntakePolicy.pack_alignment_width` 支持将不规则航段批填充至目标宽度并标记为 `PADDING_SLOT`。
+- **动态微批打包对齐（已落地）**：`IntakePolicy.pack_alignment_width` 支持将不规则航段批填充至目标宽度并标记为 `PADDING_SLOT`；`BuoyStationIntakeService.ingest` 在 `pack_alignment_width>1` 时自动插入确定性填充记录，`pack_to_alignment` / `pack_normalized_to_alignment` / `pack_microbatches` 提供显式打包。填充位全部 `mask_active=False`，统计/归约/梯度/归一零贡献。
 - **双版本影子回滚**：`VoyageRuleVersion.shadow_parent_version` 记录影子对照版本，二期支持在单次提交内异步评估影子规则指标。
 - **离群分片降权**：`SlotShardAggregate.drift_attenuation_q` 预留定点数衰减因子，二期可根据 `FenceReport.drift_score` 调整异常海域分片权重。
+
+## 5. Phase-2 Multi-Sector, Split-Resume & Cross-Sector Mix Contracts
+
+### 5.1 Sector calibration continuity & ranking invariance
+
+- `BathymetryScalerService.update_sector_profiles(candidates, declared_sectors=())` 对每个海区维护可合并的 Decimal 移位充分统计量（`count/anchor/sum_shift/sum_sq_shift`），并按 `commit_id` 去重；未出现在本批的海区保留既有 `SectorProfile` 对象。`fit_sector_profiles` 仍为全量替换语义（五态对拍使用）。
+- 对同一老海区有效候选集合，以下扰动不得改变其 ELIGIBLE 槽位按 `(-normalized_weight, commit_id)` 确定的有效排位：(a) 并入仅含新海区记录的批次；(b) 追加任意数量 `NO_GO_ZONE`/`MAINTENANCE_IDLE`/`PADDING_SLOT` 掩码记录；(c) 对全部水深值加同一有限常数（z-score 平移不变）。
+- `SplitBatchCoordinator.rank_only` 与 `POST /api/v1/mooring/rank` 在固定权重、单次拟合、单次联合围栏归一的条件下提供该不变性的核对入口；`MooringAllocationPipeline.rank_candidates` 为其编排封装。
+
+### 5.2 Split / concurrent / resume equivalence
+
+- 一个逻辑批可按 `num_shards` 做规范序连续分区（`ShardPlan`），分片可用 `concurrency` 线程并发执行；所有分片共享在规范去重并集上一次性拟合的 `SectorProfile`。
+- 每个分片产出 `ShardArtifact`（`SlotShardAggregate` + `GradientShardBuffer` + `ScaledStationFeature` 元组）；合并使用 `merge_shard_aggregates` / `merge_gradient_buffers`，最终只应用一次 pooled step（种子权重与 `initial_step_count` 所有拓扑一致），并对全部卡片执行一次 `SwellWindowFenceService.evaluate_score_cards`。
+- 等价判据：整批与拆批/并发的 `ranked_station_ids`、`aggregate.digest`、`step.weights` 完全一致，ELIGIBLE 槽位 `normalized_weight` 最大差为 `0.0`。
+- 续跑账本：`ShardLedger` 协议 + `InMemoryShardLedger`；SQLite 侧由 `VoyageVersionStore` 的 `batch_shard_progress(batch_key, shard_id, ..., artifact_json)` 与 `batch_run_ledger(batch_key, ..., merged_digest, status)` 支撑（`StoreShardLedger`）。`run_split(interrupt_after=k)` 处理 k 个新分片后抛 `BatchInterruptedError`（已落盘）；`resume_split` 重载已完成分片并只处理缺失分片，`ReconciliationReport.accounts_match` 校验分片账户计数合计等于合并聚合且分片数齐全。
+- 流水线入口 `MooringAllocationPipeline.submit_split_batch`（HTTP `POST /api/v1/mooring/split-allocations`，或 `/allocations` 请求体带 `split` 对象）在终态把合并特征折叠进累计 `CruiseSlotAccumulator`、把合并梯度经 `import_buffer` 应用同一步，并写 `station_commits` + `slot_checkpoints`；中断返回 `status=INTERRUPTED`（HTTP 202）与 `resume_request`；同 `batch_key` 终态后重放返回 `IDEMPOTENT_REPLAY`。
+
+### 5.3 Cross-sector same-vessel mix decision
+
+- `CrossSectorMixPolicy`（可 JSON 化）含 `min_saved_deadhead_hours`、`min_window_slack_hours`、`deployment_service_hours`、`default_cross_sector_hours`、`default_home_leg_hours`、`cross_sector_hours` 对称键矩阵、`home_sector_hours`、`block_on_swell`。
+- `CrossSectorMixPlanner.evaluate(candidates, now_ts=, max_swell_m=)` 按 `vessel_id` 分组、按 `(event_ts, seq_no, slot_id)` 排序；对相邻跨海区连接计算 `window_gap_hours`、`reposition_hours`、`required_gap_hours = service + reposition + min_slack`、`feasible` 与 `saved_deadhead_hours = home_leg(a)+home_leg(b)-reposition`。
+- 逐船结论码：`MIX_RECOMMENDED` / `KEEP_SEPARATE_WINDOW_RISK` / `KEEP_SEPARATE_LOW_SAVING` / `SINGLE_SECTOR` / `MIX_DISABLED`；批级结论：`MIX`（全部跨区船可行且收益达标）、`SEPARATE`（存在风险/低收益船舶，安全子集仍在 `mixable_vessel_ids` 与 `vessel_plans` 中给出）、`NO_CROSS_SECTOR`、`DISABLED`。每个结论附带中文 `reasons` 与稳定 `reason_codes`，响应 `basis` 回显全部策略参数。
+- 接口：`POST /api/v1/mooring/mix-decision`（别名 `/mix`、`/mix-plan`、`/cross-sector-mix`）、`pipeline.evaluate_mix_decision`、`cli mix-decide [--input file.json]`；`/allocations` 与拆批响应自动附带 `cross_sector_mix`（别名 `mix_decision`）。

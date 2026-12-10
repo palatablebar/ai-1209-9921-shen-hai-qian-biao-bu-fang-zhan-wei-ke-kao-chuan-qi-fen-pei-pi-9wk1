@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 from decimal import Decimal
 import math
 from typing import Iterable, Mapping
@@ -36,6 +37,142 @@ def _shifted_moments(values: list[float]) -> tuple[float, float, float]:
     return anchor, float(mean_dec), math.sqrt(variance)
 
 
+@dataclass(frozen=True)
+class _FeatureMoments:
+    """Mergeable shifted sufficient statistics in arbitrary-precision Decimal.
+
+    Stores ``n`` and, relative to ``anchor`` (the smallest observed raw value),
+    ``s1 = sum(x - anchor)`` and ``s2 = sum((x - anchor)^2)``.  Merging two
+    buckets with different anchors is exact via the standard shift identity, so
+    cumulative per-sector calibration never loses the high-baseline anchor and
+    stays invariant to a global additive depth offset.
+    """
+
+    count: int
+    anchor: Decimal
+    sum_shift: Decimal
+    sum_sq_shift: Decimal
+
+    @classmethod
+    def from_values(cls, values: list[float]) -> "_FeatureMoments | None":
+        if not values:
+            return None
+        anchor = min(values)
+        anchor_dec = Decimal(repr(anchor))
+        shifted = [Decimal(repr(v)) - anchor_dec for v in values]
+        return cls(
+            count=len(values),
+            anchor=anchor_dec,
+            sum_shift=sum(shifted, Decimal(0)),
+            sum_sq_shift=sum((d * d for d in shifted), Decimal(0)),
+        )
+
+    def merge(self, other: "_FeatureMoments") -> "_FeatureMoments":
+        anchor = min(self.anchor, other.anchor)
+        merged_s1 = Decimal(0)
+        merged_s2 = Decimal(0)
+        for bucket in (self, other):
+            delta = bucket.anchor - anchor  # shift bucket values onto `anchor`
+            n = Decimal(bucket.count)
+            merged_s1 += bucket.sum_shift + n * delta
+            merged_s2 += (
+                bucket.sum_sq_shift
+                + Decimal(2) * delta * bucket.sum_shift
+                + n * delta * delta
+            )
+        return _FeatureMoments(
+            count=self.count + other.count,
+            anchor=anchor,
+            sum_shift=merged_s1,
+            sum_sq_shift=merged_s2,
+        )
+
+    def to_float_moments(self) -> tuple[float, float, float]:
+        """Return ``(anchor_float, mean_float, std_float)`` with eps guarding."""
+        if self.count <= 0:
+            return 0.0, 0.0, 0.0
+        n = Decimal(self.count)
+        mean_shift = self.sum_shift / n
+        mean_dec = self.anchor + mean_shift
+        variance_dec = self.sum_sq_shift / n - mean_shift * mean_shift
+        variance = float(variance_dec)
+        anchor_f = float(self.anchor)
+        mean_f = float(mean_dec)
+        if variance <= _VARIANCE_EPS or not math.isfinite(variance):
+            return anchor_f, mean_f, 0.0
+        return anchor_f, mean_f, math.sqrt(variance)
+
+
+@dataclass
+class _SectorCalibration:
+    """Cumulative depth/drag/transit moments for one ocean sector bucket."""
+
+    depth: _FeatureMoments | None = None
+    drag: _FeatureMoments | None = None
+    transit: _FeatureMoments | None = None
+    active_count: int = 0
+
+    @classmethod
+    def from_candidates(cls, items: list[NormalizedCandidate]) -> "_SectorCalibration":
+        return cls(
+            depth=_FeatureMoments.from_values([i.bathymetry_m for i in items]),
+            drag=_FeatureMoments.from_values([i.current_drag for i in items]),
+            transit=_FeatureMoments.from_values([i.transit_hours for i in items]),
+            active_count=len(items),
+        )
+
+    def merge_candidates(self, items: list[NormalizedCandidate]) -> "_SectorCalibration":
+        other = _SectorCalibration.from_candidates(items)
+        return _SectorCalibration(
+            depth=self._merge_feature(self.depth, other.depth),
+            drag=self._merge_feature(self.drag, other.drag),
+            transit=self._merge_feature(self.transit, other.transit),
+            active_count=self.active_count + other.active_count,
+        )
+
+    @staticmethod
+    def _merge_feature(
+        left: _FeatureMoments | None, right: _FeatureMoments | None
+    ) -> _FeatureMoments | None:
+        if left is None:
+            return right
+        if right is None:
+            return left
+        return left.merge(right)
+
+    def to_profile(self, sector_id: str) -> SectorProfile:
+        if self.active_count <= 0 or self.depth is None or self.drag is None:
+            return SectorProfile(
+                sector_id=sector_id, active_count=0, depth_anchor=0.0, depth_mean=0.0,
+                depth_std=0.0, drag_anchor=0.0, drag_mean=0.0, drag_std=0.0,
+                transit_mean=0.0, transit_std=0.0, status=SectorScaleStatus.EMPTY_SECTOR,
+            )
+        d_anchor, d_mean, d_std = self.depth.to_float_moments()
+        g_anchor, g_mean, g_std = self.drag.to_float_moments()
+        if self.transit is not None:
+            _, t_mean, t_std = self.transit.to_float_moments()
+        else:
+            t_mean = t_std = 0.0
+        status = (
+            SectorScaleStatus.ZERO_VARIANCE
+            if d_std <= _VARIANCE_EPS or g_std <= _VARIANCE_EPS
+            else SectorScaleStatus.NORMAL
+        )
+        return SectorProfile(
+            sector_id=sector_id,
+            active_count=self.active_count,
+            depth_anchor=d_anchor,
+            depth_mean=d_mean,
+            depth_std=d_std,
+            drag_anchor=g_anchor,
+            drag_mean=g_mean,
+            drag_std=g_std,
+            transit_mean=t_mean,
+            transit_std=t_std,
+            status=status,
+        )
+
+
 def _clip_zscore(value: float, mean: float, std: float, clip_sigma: float) -> float:
     if std <= _VARIANCE_EPS:
         return 0.0
@@ -55,6 +192,14 @@ class BathymetryScalerService:
     def __init__(self, active_rule: VoyageRuleVersion) -> None:
         self._rule = active_rule
         self._profiles: dict[str, SectorProfile] = {}
+        #: Cumulative mergeable calibration buckets keyed by sector.  Once an
+        #: old sea area has been calibrated, later onboarding of new sectors only
+        #: adds buckets and never wipes the old sector's calibration.
+        self._calibration: dict[str, _SectorCalibration] = {}
+        #: Commit ids already absorbed into cumulative calibration, matching the
+        #: accumulator's idempotent dedup so overlapping/resumed batches cannot
+        #: double-weight a station's depth moments.
+        self._seen_commits: set[str] = set()
 
     @property
     def active_rule(self) -> VoyageRuleVersion:
@@ -63,6 +208,37 @@ class BathymetryScalerService:
     @property
     def sector_profiles(self) -> dict[str, SectorProfile]:
         return dict(self._profiles)
+
+    @property
+    def calibration_sectors(self) -> tuple[str, ...]:
+        return tuple(sorted(self._calibration.keys()))
+
+    def get_sector_profile(self, sector_id: str) -> SectorProfile | None:
+        return self._profiles.get(sector_id)
+
+    def load_sector_profiles(
+        self, profiles: Mapping[str, SectorProfile]
+    ) -> dict[str, SectorProfile]:
+        """Adopt profiles fitted by another component (e.g. the split coordinator).
+
+        Existing cumulative merge buckets and commit dedup state are dropped;
+        subsequent :meth:`update_sector_profiles` calls rebuild merge state from
+        new batches while preserving any sector profile not refreshed.
+        """
+        self._profiles = dict(profiles)
+        self._calibration = {}
+        self._seen_commits = set()
+        return dict(self._profiles)
+
+    def adopt_calibration_from(self, other: "BathymetryScalerService") -> None:
+        """Adopt another scaler's profiles, merge buckets, and commit dedup set.
+
+        Used by the pipeline after a split-batch run so the long-lived scaler
+        keeps exactly the per-sector calibration shared by all shards.
+        """
+        self._profiles = dict(other.sector_profiles)
+        self._calibration = dict(getattr(other, "_calibration", {}))
+        self._seen_commits = set(getattr(other, "_seen_commits", set()))
 
     def apply_rule(self, rule: VoyageRuleVersion) -> None:
         """Propagate an updated voyage rule version to the scaler."""
@@ -74,16 +250,24 @@ class BathymetryScalerService:
         candidates: Iterable[NormalizedCandidate],
         declared_sectors: Iterable[str] = (),
     ) -> dict[str, SectorProfile]:
-        """Calibrate per-sector shifted-anchor profiles while excluding masked slots."""
+        """Calibrate per-sector shifted-anchor profiles while excluding masked slots.
+
+        This is a full (re)fit of the supplied snapshot: existing profiles and
+        cumulative buckets are replaced.  Streaming onboarding should use
+        :meth:`update_sector_profiles` to preserve prior calibration.
+        """
         grouped: dict[str, list[NormalizedCandidate]] = defaultdict(list)
         all_sectors: set[str] = set(declared_sectors)
+        seen_commits: set[str] = set()
 
         for cand in candidates:
             all_sectors.add(cand.sector_id)
             if cand.mask_active:
                 grouped[cand.sector_id].append(cand)
+                seen_commits.add(cand.commit_id)
 
         profiles: dict[str, SectorProfile] = {}
+        calibration: dict[str, _SectorCalibration] = {}
         for sector_id in sorted(all_sectors):
             active_items = grouped.get(sector_id, [])
             if not active_items:
@@ -129,9 +313,69 @@ class BathymetryScalerService:
                 transit_std=transit_std,
                 status=status,
             )
+            calibration[sector_id] = _SectorCalibration.from_candidates(active_items)
+
+        self._profiles = profiles
+        self._calibration = calibration
+        self._seen_commits = seen_commits
+        return dict(profiles)
+
+    def update_sector_profiles(
+        self,
+        candidates: Iterable[NormalizedCandidate],
+        declared_sectors: Iterable[str] = (),
+    ) -> dict[str, SectorProfile]:
+        """Merge a new batch into cumulative per-sector calibration.
+
+        Sectors absent from this batch keep their previously fitted
+        :class:`SectorProfile` object byte-for-byte, so adding a brand-new sea
+        area (or extra masked no-fly slots) cannot perturb the old sea area's
+        effective ranking.  Active samples for known sectors are merged with
+        exact shifted sufficient statistics.
+        """
+        grouped: dict[str, list[NormalizedCandidate]] = defaultdict(list)
+        all_sectors: set[str] = set(declared_sectors)
+        for cand in candidates:
+            all_sectors.add(cand.sector_id)
+            if cand.mask_active and cand.commit_id not in self._seen_commits:
+                grouped[cand.sector_id].append(cand)
+                self._seen_commits.add(cand.commit_id)
+
+        profiles = dict(self._profiles)
+        for sector_id in sorted(all_sectors):
+            active_items = grouped.get(sector_id, [])
+            existing = profiles.get(sector_id)
+            if not active_items:
+                if existing is None:
+                    profiles[sector_id] = SectorProfile(
+                        sector_id=sector_id,
+                        active_count=0,
+                        depth_anchor=0.0,
+                        depth_mean=0.0,
+                        depth_std=0.0,
+                        drag_anchor=0.0,
+                        drag_mean=0.0,
+                        drag_std=0.0,
+                        transit_mean=0.0,
+                        transit_std=0.0,
+                        status=SectorScaleStatus.EMPTY_SECTOR,
+                    )
+                continue
+
+            calibration = self._calibration.get(sector_id)
+            if calibration is None:
+                calibration = _SectorCalibration.from_candidates(active_items)
+            else:
+                calibration = calibration.merge_candidates(active_items)
+            self._calibration[sector_id] = calibration
+            profiles[sector_id] = calibration.to_profile(sector_id)
 
         self._profiles = profiles
         return dict(profiles)
+
+    # Backward-friendly alias for callers that think in terms of merging.
+    merge_sector_profiles = update_sector_profiles
+
 
     def transform_candidates(
         self,

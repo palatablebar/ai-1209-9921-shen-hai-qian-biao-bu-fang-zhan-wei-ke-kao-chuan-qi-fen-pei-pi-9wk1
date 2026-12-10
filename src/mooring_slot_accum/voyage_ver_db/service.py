@@ -7,7 +7,7 @@ import json
 import sqlite3
 import threading
 import time
-from typing import Iterator
+from typing import Any, Iterator
 
 from mooring_slot_accum.voyage_ver_db.contracts import (
     CommitOutcome,
@@ -24,6 +24,8 @@ _SCHEMA_SQL: tuple[str, ...] = (
     "CREATE TABLE IF NOT EXISTS voyage_rules (version INTEGER PRIMARY KEY, rule_name TEXT NOT NULL, depth_clip_sigma REAL NOT NULL, max_grad_norm REAL NOT NULL, base_learning_rate REAL NOT NULL, lr_decay REAL NOT NULL, max_swell_m REAL NOT NULL, drift_alert_threshold REAL NOT NULL, score_temperature REAL NOT NULL, is_active INTEGER NOT NULL DEFAULT 0, shadow_parent_version INTEGER)",
     "CREATE TABLE IF NOT EXISTS station_commits (batch_key TEXT PRIMARY KEY, rule_version INTEGER NOT NULL, watermark_ts INTEGER NOT NULL, active_count INTEGER NOT NULL, masked_count INTEGER NOT NULL, quarantined_count INTEGER NOT NULL, retracted_count INTEGER NOT NULL, status TEXT NOT NULL, checkpoint_digest TEXT NOT NULL, retracted_ids_json TEXT NOT NULL DEFAULT '[]', created_at_ms INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS slot_checkpoints (rule_version INTEGER PRIMARY KEY, step_count INTEGER NOT NULL, watermark_ts INTEGER NOT NULL, active_count INTEGER NOT NULL, weights_json TEXT NOT NULL, aggregate_json TEXT NOT NULL, checkpoint_digest TEXT NOT NULL, updated_at_ms INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS batch_shard_progress (batch_key TEXT NOT NULL, shard_id TEXT NOT NULL, rule_version INTEGER NOT NULL, status TEXT NOT NULL, active_count INTEGER NOT NULL, digest TEXT NOT NULL, artifact_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL, PRIMARY KEY (batch_key, shard_id))",
+    "CREATE TABLE IF NOT EXISTS batch_run_ledger (batch_key TEXT PRIMARY KEY, mode TEXT NOT NULL, shard_count INTEGER NOT NULL, merged_digest TEXT NOT NULL, status TEXT NOT NULL, updated_at_ms INTEGER NOT NULL)",
 )
 
 
@@ -219,3 +221,76 @@ class VoyageVersionStore:
                 )
                 for r in rows
             )
+
+    # ------------------------------------------------- split-batch resume ledger
+    def save_shard_progress(
+        self,
+        batch_key: str,
+        shard_id: str,
+        rule_version: int,
+        status: str,
+        active_count: int,
+        digest: str,
+        artifact_json: str,
+    ) -> None:
+        """Upsert one completed split shard artifact for interrupt/resume accounting."""
+        now_ms = int(time.time() * 1000)
+        with self._immediate_tx() as conn:
+            conn.execute(
+                "INSERT INTO batch_shard_progress VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(batch_key, shard_id) DO UPDATE SET "
+                "rule_version=excluded.rule_version, status=excluded.status, "
+                "active_count=excluded.active_count, digest=excluded.digest, "
+                "artifact_json=excluded.artifact_json, updated_at_ms=excluded.updated_at_ms",
+                (batch_key, shard_id, rule_version, status, active_count, digest,
+                 artifact_json, now_ms),
+            )
+
+    def list_shard_progress(self, batch_key: str) -> tuple[sqlite3.Row, ...]:
+        """Return persisted shard rows for a logical batch ordered by shard id."""
+        with self._lock:
+            return tuple(
+                self._conn.execute(
+                    "SELECT * FROM batch_shard_progress WHERE batch_key = ? ORDER BY shard_id ASC",
+                    (batch_key,),
+                ).fetchall()
+            )
+
+    def clear_batch_shards(self, batch_key: str) -> None:
+        with self._immediate_tx() as conn:
+            conn.execute("DELETE FROM batch_shard_progress WHERE batch_key = ?", (batch_key,))
+
+    def upsert_batch_run(
+        self,
+        batch_key: str,
+        mode: str,
+        shard_count: int,
+        merged_digest: str,
+        status: str,
+    ) -> None:
+        """Record the final reconciliation status of a split logical batch."""
+        now_ms = int(time.time() * 1000)
+        with self._immediate_tx() as conn:
+            conn.execute(
+                "INSERT INTO batch_run_ledger VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(batch_key) DO UPDATE SET mode=excluded.mode, "
+                "shard_count=excluded.shard_count, merged_digest=excluded.merged_digest, "
+                "status=excluded.status, updated_at_ms=excluded.updated_at_ms",
+                (batch_key, mode, shard_count, merged_digest, status, now_ms),
+            )
+
+    def get_batch_run(self, batch_key: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM batch_run_ledger WHERE batch_key = ?", (batch_key,)
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "batch_key": str(row["batch_key"]),
+                "mode": str(row["mode"]),
+                "shard_count": int(row["shard_count"]),
+                "merged_digest": str(row["merged_digest"]),
+                "status": str(row["status"]),
+                "updated_at_ms": int(row["updated_at_ms"]),
+            }

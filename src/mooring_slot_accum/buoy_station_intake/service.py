@@ -17,6 +17,12 @@ from mooring_slot_accum.buoy_station_intake.contracts import (
 
 _REQUIRED_TEXT_FIELDS = ("station_id", "vessel_id", "slot_id", "sector_id")
 
+#: Stable prefix used for deterministic alignment padding records.
+ALIGN_PADDING_STATION_PREFIX = "PAD-ALIGN"
+ALIGN_PADDING_VESSEL_ID = "VES-PAD-ALIGN"
+ALIGN_PADDING_SLOT_PREFIX = "SLOT-PAD-ALIGN"
+ALIGN_PADDING_SECTOR_ID = "SEC-PADDING-ALIGN"
+
 
 def canonical_sort_key(
     candidate: StationSlotCandidate | NormalizedCandidate,
@@ -29,6 +35,145 @@ def canonical_sort_key(
         candidate.event_ts,
         candidate.seq_no,
     )
+
+
+def alignment_padding_candidates(
+    count: int,
+    width: int,
+    *,
+    start_index: int = 0,
+    watermark_ts: int = 0,
+    sector_id: str = ALIGN_PADDING_SECTOR_ID,
+) -> tuple[StationSlotCandidate, ...]:
+    """Build ``count`` deterministic ``PADDING_SLOT`` records for pack alignment.
+
+    Padding records carry extreme-but-finite neutral values and the masked
+    ``PADDING_SLOT`` zone status, so every downstream stage gives them exactly
+    zero weight / count / gradient contribution.  Identical inputs always yield
+    byte-identical padding identities, which keeps split and whole batches
+    reconciliable.
+    """
+    if count <= 0:
+        return ()
+    if width < 1:
+        raise IntakeValidationError("alignment width must be >= 1")
+    pads: list[StationSlotCandidate] = []
+    for offset in range(count):
+        idx = start_index + offset
+        pads.append(
+            StationSlotCandidate(
+                station_id=f"{ALIGN_PADDING_STATION_PREFIX}-W{width}-{idx:05d}",
+                vessel_id=ALIGN_PADDING_VESSEL_ID,
+                slot_id=f"{ALIGN_PADDING_SLOT_PREFIX}-W{width}-{idx:05d}",
+                sector_id=sector_id,
+                event_ts=watermark_ts,
+                seq_no=900_000 + idx,
+                bathymetry_m=0.0,
+                current_drag=0.0,
+                transit_hours=0.0,
+                swell_height_m=0.0,
+                priority_label=0.0,
+                zone_status=ZoneStatus.PADDING_SLOT.value,
+            )
+        )
+    return tuple(pads)
+
+
+def pack_to_alignment(
+    candidates: Iterable[StationSlotCandidate],
+    width: int,
+    *,
+    watermark_ts: int = 0,
+) -> tuple[StationSlotCandidate, ...]:
+    """Append deterministic padding so the packed total is a multiple of ``width``.
+
+    With ``width <= 1`` the input is returned unchanged.  Long/short transit
+    segments mixed in one pack are therefore aligned to the same micro-batch
+    width; the inserted fill slots are masked and cannot change any effective
+    ranking or reduction.
+    """
+    materialized = tuple(candidates)
+    if width is None or width <= 1:
+        return materialized
+    remainder = len(materialized) % width
+    pad_count = (width - remainder) % width
+    if pad_count == 0:
+        return materialized
+    return materialized + alignment_padding_candidates(
+        pad_count, width, start_index=len(materialized), watermark_ts=watermark_ts
+    )
+
+
+def pack_microbatches(
+    candidates: Iterable[StationSlotCandidate],
+    micro_batch_size: int,
+    alignment_width: int = 0,
+) -> tuple[tuple[StationSlotCandidate, ...], ...]:
+    """Slice candidates into fixed-size micro-batches with optional width padding.
+
+    ``alignment_width`` (when greater than the batch size) pads every slice up
+    to that alignment width; otherwise each slice is padded to
+    ``micro_batch_size`` when ``align_each_chunk`` is requested via a positive
+    ``alignment_width`` equal to the batch size.  The returned packs preserve
+    canonical order after the caller sorts/ingests them; padding is always
+    zero-contribution.
+    """
+    size = max(1, int(micro_batch_size))
+    items = tuple(candidates)
+    packs: list[tuple[StationSlotCandidate, ...]] = []
+    target_width = max(size, int(alignment_width or 0))
+    for start in range(0, len(items), size):
+        chunk = items[start : start + size]
+        if alignment_width and alignment_width > 0:
+            chunk = pack_to_alignment(chunk, target_width)
+        packs.append(chunk)
+    return tuple(packs)
+
+
+def pack_normalized_to_alignment(
+    records: Iterable[NormalizedCandidate],
+    width: int,
+    *,
+    namespace: str = "",
+) -> tuple[NormalizedCandidate, ...]:
+    """Pad canonicalized records (already masked) to a multiple of ``width``.
+
+    Used by the split-batch coordinator so range shards can be aligned without
+    re-running raw intake; inserted records are ``mask_active=False``.
+    ``namespace`` (e.g. a shard id) makes filler identities globally unique
+    across concurrently processed shards.
+    """
+    materialized = tuple(records)
+    if width is None or width <= 1:
+        return materialized
+    pad_count = (-len(materialized)) % width
+    if pad_count == 0:
+        return materialized
+    ns = f"-{namespace}" if namespace else ""
+    pads: list[NormalizedCandidate] = []
+    for offset in range(pad_count):
+        idx = len(materialized) + offset
+        cid = f"{ALIGN_PADDING_STATION_PREFIX}-N{ns}-W{width}-{idx:05d}"
+        pads.append(
+            NormalizedCandidate(
+                commit_id=cid,
+                station_id=f"{ALIGN_PADDING_STATION_PREFIX}-N{ns}-W{width}-{idx:05d}",
+                vessel_id=ALIGN_PADDING_VESSEL_ID,
+                slot_id=f"{ALIGN_PADDING_SLOT_PREFIX}-N{ns}-W{width}-{idx:05d}",
+                sector_id=ALIGN_PADDING_SECTOR_ID,
+                event_ts=0,
+                seq_no=900_000 + idx,
+                bathymetry_m=0.0,
+                current_drag=0.0,
+                transit_hours=0.0,
+                swell_height_m=0.0,
+                priority_label=0.0,
+                zone_status=ZoneStatus.PADDING_SLOT,
+                mask_active=False,
+                mask_reason="PADDING_SLOT",
+            )
+        )
+    return materialized + tuple(pads)
 
 
 def parse_candidate_dict(payload: Mapping[str, Any]) -> StationSlotCandidate:
@@ -165,7 +310,19 @@ class BuoyStationIntakeService:
         if watermark_ts < 0:
             raise IntakeValidationError("watermark_ts must be non-negative")
 
-        ordered_raw = sorted(candidates, key=canonical_sort_key)
+        raw_records = list(candidates)
+        if self._policy.pack_alignment_width and self._policy.pack_alignment_width > 1:
+            # Phase-2 dynamic micro-batch alignment: irregular long/short segment
+            # batches are filled to the target width with explicit PADDING_SLOT
+            # records.  Fillers are masked and contribute zero everywhere.
+            raw_records = list(
+                pack_to_alignment(
+                    raw_records,
+                    self._policy.pack_alignment_width,
+                    watermark_ts=watermark_ts,
+                )
+            )
+        ordered_raw = sorted(raw_records, key=canonical_sort_key)
         seen_ids: set[str] = set()
         normalized: list[NormalizedCandidate] = []
         future_blocked: list[str] = []

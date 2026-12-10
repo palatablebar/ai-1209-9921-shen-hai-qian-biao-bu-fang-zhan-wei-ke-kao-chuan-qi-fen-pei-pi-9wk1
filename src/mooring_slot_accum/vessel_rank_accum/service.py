@@ -58,11 +58,14 @@ class VesselRankAccumulator:
     """Micro-batch ranking gradient accumulator with L2 clipping and rule-version isolation."""
 
     def __init__(
-        self, active_rule: VoyageRuleVersion, initial_weights: RankWeights | None = None
+        self,
+        active_rule: VoyageRuleVersion,
+        initial_weights: RankWeights | None = None,
+        initial_step_count: int = 0,
     ) -> None:
         self._rule = active_rule
         self._weights = initial_weights or RankWeights()
-        self._step_count = 0
+        self._step_count = max(0, int(initial_step_count))
         self._last_discarded_stale = 0
         self._clear_pending()
 

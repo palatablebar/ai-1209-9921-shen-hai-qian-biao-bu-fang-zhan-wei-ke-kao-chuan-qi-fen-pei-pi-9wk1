@@ -6,7 +6,11 @@ from mooring_slot_accum.bathymetry_scaler.contracts import (
     SectorProfile,
     SectorScaleStatus,
 )
-from mooring_slot_accum.bathymetry_scaler.service import BathymetryScalerService
+from mooring_slot_accum.bathymetry_scaler.service import (
+    BathymetryScalerService,
+    _FeatureMoments,
+    _SectorCalibration,
+)
 
 __all__ = [
     "BathymetryScalerService",
@@ -14,4 +18,6 @@ __all__ = [
     "ScaledStationFeature",
     "SectorProfile",
     "SectorScaleStatus",
+    "_FeatureMoments",
+    "_SectorCalibration",
 ]

@@ -23,7 +23,22 @@ ROUTE_TABLE: tuple[dict[str, str], ...] = (
     {
         "method": "POST",
         "path": "/api/v1/mooring/allocations",
-        "summary": "Submit station-vessel allocation batch with idempotency and retractions",
+        "summary": "Submit station-vessel allocation batch with idempotency, retractions, and cross-sector mix basis",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/mooring/split-allocations",
+        "summary": "Submit a logical batch via concurrent/resumable split shards with whole-batch parity reconciliation",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/mooring/mix-decision",
+        "summary": "Decide whether same-vessel cross-sector slots should be mixed with quantified window/saving basis",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/mooring/rank",
+        "summary": "Read-only deterministic ranking under current weights for multi-sector invariance checks",
     },
     {
         "method": "GET",
@@ -40,7 +55,24 @@ ROUTE_TABLE: tuple[dict[str, str], ...] = (
         "path": "/api/v1/mooring/rollback",
         "summary": "Switch or roll back rule version with optimistic locking",
     },
+    # Compatibility aliases for the Phase-2 scheduling decision surface.
+    {"method": "POST", "path": "/api/v1/mooring/mix", "summary": "Alias of /mix-decision"},
+    {"method": "POST", "path": "/api/v1/mooring/mix-plan", "summary": "Alias of /mix-decision"},
+    {"method": "POST", "path": "/api/v1/mooring/cross-sector-mix", "summary": "Alias of /mix-decision"},
+    {"method": "POST", "path": "/api/v1/mooring/split", "summary": "Alias of /split-allocations"},
+    {"method": "POST", "path": "/api/v1/mooring/batch-split", "summary": "Alias of /split-allocations"},
 )
+
+#: Alternative path spellings accepted by the dispatcher.
+PATH_ALIASES: dict[str, str] = {
+    "/api/v1/mooring/mix": "/api/v1/mooring/mix-decision",
+    "/api/v1/mooring/mix-plan": "/api/v1/mooring/mix-decision",
+    "/api/v1/mooring/cross-sector-mix": "/api/v1/mooring/mix-decision",
+    "/api/v1/mooring/mixing-decision": "/api/v1/mooring/mix-decision",
+    "/api/v1/mooring/split": "/api/v1/mooring/split-allocations",
+    "/api/v1/mooring/batch-split": "/api/v1/mooring/split-allocations",
+    "/api/v1/mooring/split-batch": "/api/v1/mooring/split-allocations",
+}
 
 
 class MooringHTTPApp:
@@ -62,6 +94,7 @@ class MooringHTTPApp:
         """Dispatch an HTTP method/path/body tuple and return (status_code, json_payload)."""
         parsed = urlparse(raw_path)
         path = parsed.path.rstrip("/") or "/"
+        path = PATH_ALIASES.get(path, path)
         query = parse_qs(parsed.query)
         upper_method = method.upper()
 
@@ -89,6 +122,18 @@ class MooringHTTPApp:
             if upper_method == "POST" and path == "/api/v1/mooring/allocations":
                 payload = self._decode_json_object(body)
                 return self._handle_allocations(payload)
+
+            if upper_method == "POST" and path == "/api/v1/mooring/split-allocations":
+                payload = self._decode_json_object(body)
+                return self._handle_split_allocations(payload)
+
+            if upper_method == "POST" and path == "/api/v1/mooring/mix-decision":
+                payload = self._decode_json_object(body)
+                return self._handle_mix_decision(payload)
+
+            if upper_method == "POST" and path == "/api/v1/mooring/rank":
+                payload = self._decode_json_object(body)
+                return self._handle_rank(payload)
 
             if upper_method == "POST" and path == "/api/v1/mooring/rollback":
                 payload = self._decode_json_object(body)
@@ -134,6 +179,20 @@ class MooringHTTPApp:
         if not isinstance(retract_raw, list):
             raise ValueError("retract_ids must be a JSON array")
         retract_ids = [str(item) for item in retract_raw]
+        mix_policy = payload.get("mix_policy") or payload.get("cross_sector_mix")
+
+        split_spec = payload.get("split")
+        if isinstance(split_spec, dict) and split_spec.get("enabled", True):
+            return self._handle_split_allocations(
+                {
+                    "batch_key": batch_key,
+                    "candidates": candidates,
+                    "watermark_ts": watermark_ts,
+                    "expected_version": expected_version,
+                    "mix_policy": mix_policy,
+                    **split_spec,
+                }
+            )
 
         result = self._pipeline.submit_batch(
             batch_key=batch_key,
@@ -141,8 +200,63 @@ class MooringHTTPApp:
             watermark_ts=watermark_ts,
             retract_ids=retract_ids,
             expected_version=expected_version,
+            mix_policy=mix_policy,
+            include_mix_decision=bool(payload.get("include_mix_decision", True)),
         )
         return HTTPStatus.OK, result.as_dict()
+
+    def _handle_split_allocations(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        batch_key = str(payload.get("batch_key", "")).strip()
+        if not batch_key:
+            raise ValueError("batch_key is required")
+        candidates = payload.get("candidates")
+        if not isinstance(candidates, list):
+            raise ValueError("candidates must be a JSON array")
+        watermark_raw = payload.get("watermark_ts")
+        watermark_ts = None if watermark_raw is None else int(watermark_raw)
+        expected_raw = payload.get("expected_version")
+        expected_version = None if expected_raw is None else int(expected_raw)
+        interrupt_raw = payload.get("interrupt_after")
+        result = self._pipeline.submit_split_batch(
+            batch_key=batch_key,
+            candidates=candidates,
+            num_shards=int(payload.get("num_shards", 4)),
+            concurrency=int(payload.get("concurrency", 1)),
+            pack_alignment_width=int(payload.get("pack_alignment_width", 0) or 0),
+            watermark_ts=watermark_ts,
+            expected_version=expected_version,
+            resume=bool(payload.get("resume", False)),
+            interrupt_after=None if interrupt_raw is None else int(interrupt_raw),
+            use_persistent_ledger=bool(payload.get("use_persistent_ledger", True)),
+            mix_policy=payload.get("mix_policy"),
+        )
+        status_code = HTTPStatus.OK
+        if result.get("status") == "INTERRUPTED":
+            status_code = HTTPStatus.ACCEPTED
+        return status_code, result
+
+    def _handle_mix_decision(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        candidates = payload.get("candidates")
+        if not isinstance(candidates, list):
+            raise ValueError("candidates must be a JSON array")
+        watermark_raw = payload.get("watermark_ts")
+        watermark_ts = None if watermark_raw is None else int(watermark_raw)
+        policy = payload.get("policy") or payload.get("mix_policy")
+        decision = self._pipeline.evaluate_mix_decision(
+            candidates, mix_policy=policy, watermark_ts=watermark_ts
+        )
+        return HTTPStatus.OK, decision
+
+    def _handle_rank(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        candidates = payload.get("candidates")
+        if not isinstance(candidates, list):
+            raise ValueError("candidates must be a JSON array")
+        watermark_raw = payload.get("watermark_ts")
+        watermark_ts = None if watermark_raw is None else int(watermark_raw)
+        policy = payload.get("policy") or payload.get("mix_policy")
+        return HTTPStatus.OK, self._pipeline.rank_candidates(
+            candidates, watermark_ts=watermark_ts, mix_policy=policy
+        )
 
     def _handle_rollback(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         expected_version = int(payload["expected_version"])
